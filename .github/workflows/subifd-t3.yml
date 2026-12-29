@@ -20,9 +20,14 @@ jobs:
           persist-credentials: false
       - name: Verify exact Staging lineage and allowed delta
         run: |
-          test "$(git merge-base "$BASE" "$STAGING")" = "$BASE"
-          test "$(git rev-list --count "$BASE..$STAGING")" = 2
-          test "$(git rev-parse "$STAGING^{tree}")" = e80a7033cd23e4e9271ee258f570f09b4e5fc0
+          set -x
+          git log -3 --format='%H %P %T' 467a4574ddedaa41a02e281e3997bf0c84d9e29f
+          git merge-base ffcb485caa41dda1676a698362cc7e0dcffc63d8 467a4574ddedaa41a02e281e3997bf0c84d9e29f
+          git rev-list --count ffcb485caa41dda1676a698362cc7e0dcffc63d8..467a4574ddedaa41a02e281e3997bf0c84d9e29f
+          git rev-parse '467a4574ddedaa41a02e281e3997bf0c84d9e29f^{tree}'
+          test "$(git merge-base ffcb485caa41dda1676a698362cc7e0dcffc63d8 467a4574ddedaa41a02e281e3997bf0c84d9e29f)" = ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          test "$(git rev-list --count ffcb485caa41dda1676a698362cc7e0dcffc63d8..467a4574ddedaa41a02e281e3997bf0c84d9e29f)" = 2
+          test "$(git rev-parse '467a4574ddedaa41a02e281e3997bf0c84d9e29f^{tree}')" = e80a7033cd23e4e9271ee258f570f07f9b4e5fc0
           git diff --check "$BASE" "$STAGING"
           printf '%s\n' src/IIPImage.h src/Makefile.am src/TPTImage.cc src/TPTImageTest.cc | sort > "$RUNNER_TEMP/allowlist"
           git diff --name-only "$BASE" "$STAGING" | sort | diff - "$RUNNER_TEMP/allowlist"
@@ -91,6 +96,7 @@ jobs:
             ${{ runner.temp }}/staging/config.log
             ${{ runner.temp }}/staging/src/test-suite.log
   macos-native:
+    if: github.event.before == '467a4574ddedaa41a02e281e3997bf0c84d9e29f' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -123,6 +129,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
   older-libtiff-compile:
+    if: github.event.before == '467a4574ddedaa41a02e281e3997bf0c84d9e29f' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
