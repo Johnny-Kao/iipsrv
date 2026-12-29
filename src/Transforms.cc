@@ -722,14 +722,14 @@ void Transform::interpolate_lanczos3( RawTile& in, unsigned int resampled_width,
 
 
 template<typename Src, typename Dst, typename Op>
-static void map_samples( const RawTile& in, unsigned char* buffer, uint64_t np, Op op ){
+static void map_samples( const RawTile& in, unsigned char* buffer, uint64_t np, Op op, bool force_parallel = false ){
 
   const Src* src = (const Src*) in.data;
   Dst* out = (Dst*) buffer;
 #if defined(__ICC) || defined(__INTEL_COMPILER)
 #pragma ivdep
 #elif defined(_OPENMP)
-#pragma omp parallel for if( in.width*in.height > PARALLEL_THRESHOLD )
+#pragma omp parallel for if( force_parallel || in.width*in.height > PARALLEL_THRESHOLD )
 #endif
   for( uint64_t n=0; n<np; n++ ) out[n] = op( src[n] );
 }
@@ -946,6 +946,21 @@ void Transform::gamma( RawTile& in, float g ){
 
   const uint64_t np = (uint64_t) in.width * in.height * in.channels;
   float* infptr = (float*)in.data;
+
+  // Avoid powf() for squares and square roots (preserving positive zero).
+  if( g == 2.0f ){
+    map_samples<float, float>( in, (unsigned char*)in.data, np, []( float v ){
+      const float x = v < 0.0f ? 0.0f : v;
+      return x*x;
+    }, true );
+    return;
+  }
+  if( g == 0.5f ){
+    map_samples<float, float>( in, (unsigned char*)in.data, np, []( float v ){
+      return v <= 0.0f ? 0.0f : sqrtf(v);
+    }, true );
+    return;
+  }
 
   // Loop through our pixels for floating values
 #if defined(__ICC) || defined(__INTEL_COMPILER)
