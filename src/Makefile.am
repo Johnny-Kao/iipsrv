@@ -106,4 +106,8 @@ uninstall-local:
 	rm -f "$(DESTDIR)$(sbindir)/iipsrv"
 
 
-TESTS = ../scripts/check
+check_PROGRAMS = subifd-regression
+subifd_regression_SOURCES = TPTImageTest.cc
+subifd_regression_LDADD = TPTImage.o IIPImage.o EXIF.o
+
+TESTS = ../scripts/check subifd-regression
