@@ -1,0 +1,128 @@
+name: IIPImage SubIFD Sonar Revision T3
+on:
+  push:
+    branches: [ci/subifd-sonar-t3]
+    paths: ['.github/workflows/subifd-sonar-t3.yml', 'ci/subifd/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+  STAGING: b9f089badadf93f1aa8089b2bde28f921d2c651e
+  PREVIOUS: 467a4574ddedaa41a02e281e3997bf0c84d9e29f
+jobs:
+  linux-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact Staging lineage and allowed delta
+        run: |
+          set -x
+          git log -3 --format='%H %P %T' b9f089badadf93f1aa8089b2bde28f921d2c651e
+          git merge-base ffcb485caa41dda1676a698362cc7e0dcffc63d8 b9f089badadf93f1aa8089b2bde28f921d2c651e
+          git rev-list --count ffcb485caa41dda1676a698362cc7e0dcffc63d8..b9f089badadf93f1aa8089b2bde28f921d2c651e
+          git rev-parse 'b9f089badadf93f1aa8089b2bde28f921d2c651e^{tree}'
+          test "$(git merge-base ffcb485caa41dda1676a698362cc7e0dcffc63d8 b9f089badadf93f1aa8089b2bde28f921d2c651e)" = ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          test "$(git rev-list --count ffcb485caa41dda1676a698362cc7e0dcffc63d8..b9f089badadf93f1aa8089b2bde28f921d2c651e)" = 2
+          test "$(git rev-parse 'b9f089badadf93f1aa8089b2bde28f921d2c651e^{tree}')" = 6f97f463ac4957560613c453a257a282dbe46f4e
+          git diff --check "$BASE" "$STAGING"
+          printf '%s\n' src/IIPImage.h src/Makefile.am src/TPTImage.cc src/TPTImageTest.cc | sort > "$RUNNER_TEMP/allowlist"
+          git diff --name-only "$BASE" "$STAGING" | sort | diff - "$RUNNER_TEMP/allowlist"
+          git worktree add --detach "$RUNNER_TEMP/staging" "$STAGING"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
+          git -C "$RUNNER_TEMP/baseline" apply --check "$PWD/ci/subifd/research.patch"
+          git -C "$RUNNER_TEMP/baseline" apply "$PWD/ci/subifd/research.patch"
+          for file in src/IIPImage.h src/TPTImage.cc; do
+            git show "$PREVIOUS:$file" > "$RUNNER_TEMP/previous"
+            cmp "$RUNNER_TEMP/baseline/$file" "$RUNNER_TEMP/previous"
+          done
+          printf '%s\n' src/TPTImage.cc src/TPTImageTest.cc | sort > "$RUNNER_TEMP/revision-allowlist"
+          git diff --name-only "$PREVIOUS" "$STAGING" | sort | diff - "$RUNNER_TEMP/revision-allowlist"
+          git diff --check "$PREVIOUS" "$STAGING"
+          git diff "$PREVIOUS" "$STAGING"
+          git -C "$RUNNER_TEMP/baseline" apply -R "$PWD/ci/subifd/research.patch"
+          git -C "$RUNNER_TEMP/baseline" diff --exit-code
+          git diff --stat "$BASE" "$STAGING"
+      - name: Install upstream native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config g++ libfcgi-dev libfcgi-bin libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev python3-tifffile python3-numpy python3-pil
+          pkg-config --modversion libtiff-4
+          g++ --version
+      - name: Baseline RED for new native regression
+        run: |
+          read -ra cflags <<< "$(pkg-config --cflags libtiff-4)"
+          read -ra libs <<< "$(pkg-config --libs libtiff-4)"
+          b="$RUNNER_TEMP/baseline"
+          cp "$RUNNER_TEMP/staging/src/TPTImageTest.cc" "$RUNNER_TEMP/test.cc"
+          g++ -DVERSION='"1.4"' -std=c++11 -O2 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -I"$b/src" "${cflags[@]}" "$RUNNER_TEMP/test.cc" "$b/src/TPTImage.cc" "$b/src/IIPImage.cc" "$b/src/EXIF.cc" "${libs[@]}" -o "$RUNNER_TEMP/new-test"
+          set +e
+          (cd "$RUNNER_TEMP"; ./new-test) > baseline-native.log 2>&1
+          rc=$?
+          set -e
+          cat baseline-native.log
+          test "$rc" -eq 1
+          grep -F 'Tile returned from the wrong resolution' baseline-native.log
+      - name: Baseline controls and expected SubIFD failures (three input codecs)
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh baseline "$RUNNER_TEMP/baseline" 2>&1 | tee baseline-replay.log
+      - name: Exact Staging differential (three input codecs)
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh candidate "$RUNNER_TEMP/staging" 2>&1 | tee staging-replay.log
+      - name: Exact Staging ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh sanitizer "$RUNNER_TEMP/staging" 2>&1 | tee sanitizer.log
+      - name: Configure, build and native make check
+        run: |
+          cd "$RUNNER_TEMP/staging"
+          ./autogen.sh
+          ./configure
+          make -j2
+          timeout 120s make check </dev/null
+      - name: Valid classic and SubIFD TIFFs via FastCGI JPEG requests
+        run: |
+          set -o pipefail
+          /usr/bin/python3 ci/subifd/fcgi.py "$RUNNER_TEMP/staging/src/iipsrv.fcgi" 2>&1 | tee fcgi.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-t3-evidence
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            *.log
+            ${{ runner.temp }}/staging/config.log
+            ${{ runner.temp }}/staging/src/test-suite.log
+  older-libtiff-compile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile touched units on 4.3.0; no claim of full compatibility
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libtiff-dev pkg-config
+          pkg-config --modversion libtiff-4
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/stage" "$STAGING"
+          read -ra cflags <<< "$(pkg-config --cflags libtiff-4)"
+          for tree in "$RUNNER_TEMP/base" "$RUNNER_TEMP/stage"; do
+            for unit in TPTImage IIPImage; do
+              g++ -DVERSION='"1.4"' -std=c++11 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -I"$tree/src" "${cflags[@]}" -c "$tree/src/$unit.cc" -o "$RUNNER_TEMP/$unit.o"
+            done
+          done
+          g++ -DVERSION='"1.4"' -std=c++11 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -I"$RUNNER_TEMP/stage/src" "${cflags[@]}" -c "$RUNNER_TEMP/stage/src/TPTImageTest.cc" -o "$RUNNER_TEMP/TPTImageTest.o"
+          echo 'Baseline and exact Staging changed units and revised test compile. Integrated replay remains blocked by pre-existing EXIF libtiff 4.3 API incompatibility.'
