@@ -1,0 +1,144 @@
+name: Derived statistics Staging T3
+on:
+  push:
+    branches: [ci/derived-statistics-invalidation-t3]
+    paths: ['.github/workflows/derived-statistics-t3.yml']
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+  STAGING: 7c5fcb2e432c924fdab4f684fa466fdaa92a059a
+  STAGING_TREE: 3d1b76c51498e970d73b20e0af31e54aad890477
+jobs:
+  upstream-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.STAGING }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check exact submission tree and scope
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          test "$(git merge-base "$BASE" HEAD)" = "$BASE"
+          test "$(git rev-list --count "$BASE..HEAD")" = 1
+          test "$(git diff --name-only "$BASE" HEAD)" = src/FIF.cc
+          git diff --check "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev
+      - name: macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install automake libtool pkgconf fcgi libtiff jpeg-turbo openjpeg libmemcached webp libavif jpeg-xl libomp eigen
+      - name: Configure, compile and run upstream check
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix)/opt/libomp/include"
+            export CPPFLAGS="$CFLAGS"
+            export LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix)/opt/libomp/lib"
+          fi
+          ./autogen.sh
+          ./configure
+          make -j2
+          make check </dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-build-${{ matrix.os }}
+          path: |
+            config.log
+            src/test-suite.log
+          retention-days: 14
+          if-no-files-found: ignore
+  exact-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.STAGING }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/iipsrv-research
+          ref: ef91b725bab943871e72f18b98da0c6d599fc895
+          path: research-evidence
+          persist-credentials: false
+      - name: Verify exact staged code and independent patch
+        run: |
+          set -eux
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          test "$(git diff --name-only "$BASE" HEAD)" = src/FIF.cc
+          cmp src/FIF.cc research-evidence/candidate/FIF.cc
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
+          git -C "$RUNNER_TEMP/baseline" apply --check "$GITHUB_WORKSPACE/research-evidence/candidate.patch"
+          git -C "$RUNNER_TEMP/baseline" apply "$GITHUB_WORKSPACE/research-evidence/candidate.patch"
+          cmp "$RUNNER_TEMP/baseline/src/FIF.cc" src/FIF.cc
+          git -C "$RUNNER_TEMP/baseline" restore src/FIF.cc
+          test -z "$(git -C "$RUNNER_TEMP/baseline" status --porcelain)"
+      - name: Install regression dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libopenjp2-7-dev libeigen3-dev python3-numpy python3-pil python3-tifffile
+          /usr/bin/python3 -c 'import numpy, tifffile; from PIL import features; assert features.check_codec("jpg_2000")'
+      - name: Build baseline and exact Staging debug binaries
+        run: |
+          set -eo pipefail
+          for mode in baseline staging; do
+            if [[ "$mode" == baseline ]]; then b="$RUNNER_TEMP/baseline"; else b="$GITHUB_WORKSPACE"; fi
+            (
+              cd "$b"
+              ./autogen.sh
+              ./configure --enable-debug-mode --disable-libmemcached | tee "$RUNNER_TEMP/configure-$mode.txt"
+              grep -Eq 'Eigen[[:space:]]*:[[:space:]]*true' "$RUNNER_TEMP/configure-$mode.txt"
+              grep -Eq 'PNG  Output[[:space:]]*:[[:space:]]*true' "$RUNNER_TEMP/configure-$mode.txt"
+              grep -F 'true (OpenJPEG)' "$RUNNER_TEMP/configure-$mode.txt"
+              make -j2
+              timeout 120s make check </dev/null
+              cp src/iipsrv.fcgi "$RUNNER_TEMP/$mode.fcgi"
+            )
+          done
+          sha256sum "$RUNNER_TEMP/baseline.fcgi" "$RUNNER_TEMP/staging.fcgi"
+          if cmp -s "$RUNNER_TEMP/baseline.fcgi" "$RUNNER_TEMP/staging.fcgi"; then exit 1; fi
+      - name: Exact fresh-reference regression including cache controls
+        run: |
+          set -eo pipefail
+          /usr/bin/python3 research-evidence/tests/regression.py "$RUNNER_TEMP/baseline.fcgi" "$RUNNER_TEMP/staging.fcgi" | tee "$RUNNER_TEMP/regression.txt"
+          /usr/bin/python3 - "$RUNNER_TEMP/regression.txt" <<'PY'
+          import json, re, sys
+          rows=json.loads(re.search(r"(?ms)^\[\n.*?^\]",open(sys.argv[1]).read()).group())
+          old=[r for r in rows if r["build"]=="old"]
+          new=[r for r in rows if r["build"]=="new"]
+          assert len(old)==len(new)==56
+          old_fail=sum(r["mismatched_values_after_replacement"]>0 for r in old)
+          new_fail=sum(r["mismatched_values_after_replacement"]>0 for r in new)
+          assert old_fail>0 and new_fail==0
+          print(f"Exact Staging regression: baseline {old_fail}/56 mismatched; Staging {new_fail}/56 mismatched")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: derived-statistics-t3
+          path: |
+            ${{ runner.temp }}/configure-*.txt
+            ${{ runner.temp }}/regression.txt
+            src/test-suite.log
+          retention-days: 14
+          if-no-files-found: ignore
