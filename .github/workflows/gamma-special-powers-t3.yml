@@ -1,0 +1,165 @@
+name: Gamma special powers exact Staging T3
+on:
+  push:
+    branches: [ci/gamma-special-powers-t3]
+    paths: ['.github/workflows/gamma-special-powers-t3.yml']
+permissions:
+  contents: read
+env:
+  UPSTREAM: 071332ba8d3bd743a3bb3e8fc483510d55949390
+  STAGING: 25c3dcdbb783bf09bd6425a36391f4713a7aa12b
+  STAGING_TREE: 3f9776332eee5cb4c15253ff55eafef3cc93cd02
+jobs:
+  linux-t3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.STAGING }}
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/iipsrv-research
+          ref: 37703d3a5ea35ea3a534dd1042e9181860239599
+          path: research-evidence
+          persist-credentials: false
+      - name: Verify exact Staging tree and independent patch
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "$STAGING"
+          test "$(git -C upstream rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          test "$(git -C upstream merge-base "$UPSTREAM" HEAD)" = "$UPSTREAM"
+          test "$(git -C upstream rev-list --count "$UPSTREAM..HEAD")" = 1
+          test "$(git -C upstream diff --name-only "$UPSTREAM" HEAD)" = src/Transforms.cc
+          git -C upstream diff --check "$UPSTREAM" HEAD
+          git -C upstream worktree add --detach "$GITHUB_WORKSPACE/baseline-tree" "$UPSTREAM"
+          test "$(git -C baseline-tree hash-object src/Transforms.cc)" = b8e6fdf5df56909e16d614b6add9c8b14a9f6c9f
+          cp baseline-tree/src/Transforms.cc "$RUNNER_TEMP/baseline.cc"
+          git -C baseline-tree apply --check "$GITHUB_WORKSPACE/research-evidence/gamma-special-powers-selected.patch"
+          git -C baseline-tree apply "$GITHUB_WORKSPACE/research-evidence/gamma-special-powers-selected.patch"
+          cmp baseline-tree/src/Transforms.cc upstream/src/Transforms.cc
+          git -C baseline-tree restore src/Transforms.cc
+          cp -R research-evidence/tests tests
+          # Additional baseline-only A/A repetitions for ordinary gamma controls.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tests/server_bench.py'); s=p.read_text()
+          old="enumerate(['base','helper','helper','base'])"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"enumerate(['base','helper','helper','base'] + (['base']*4 if gamma == '0.45' else []))"))
+          p=Path('tests/followup/edge_run.py'); s=p.read_text()
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"enumerate(['base','helper','helper','base'] + (['base']*4 if g not in (0.5,2.0) else []))"))
+          PY
+      - name: Install native dependencies and record environment
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev python3-numpy python3-tifffile python3-pil python3-psutil
+          { date -u; uname -a; g++ --version; lscpu; nproc; free -m; grep Cpus_allowed_list /proc/self/status; cat /sys/fs/cgroup/cpu.max || true; cat /sys/fs/cgroup/memory.max || true; } | tee tests/environment.txt
+      - name: Full baseline native build and check
+        run: |
+          set -eo pipefail
+          cd baseline-tree
+          ./autogen.sh
+          ./configure | tee ../tests/configure.txt
+          make -j2
+          timeout 120s make check </dev/null | tee ../tests/base-check.log
+          cp src/iipsrv.fcgi ../tests/server-base
+      - name: Full candidate native build and check
+        run: |
+          set -euxo pipefail
+          git -C upstream diff --stat "$UPSTREAM" HEAD
+          sha256sum "$RUNNER_TEMP/baseline.cc" upstream/src/Transforms.cc | tee tests/source-sha256.txt
+          echo '29664ffe151fc4823c6cd6037495cd1df4c0cc38bba9ee98448e2679b8adfe1b  upstream/src/Transforms.cc' | sha256sum -c -
+          cd upstream
+          ./autogen.sh
+          ./configure | tee ../tests/configure-candidate.txt
+          make -j2
+          timeout 120s make check </dev/null | tee ../tests/helper-check.log
+          cp src/iipsrv.fcgi ../tests/server-helper
+      - name: Numerical oracle, untouched controls, in-place contract and fenv
+        run: |
+          set -euxo pipefail
+          flags=(-std=c++11 -O2 -fopenmp -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -Iupstream/src)
+          for v in base helper; do
+            src="$RUNNER_TEMP/baseline.cc"; if [[ "$v" == helper ]]; then src=upstream/src/Transforms.cc; fi
+            g++ "${flags[@]}" -c "$src" -o "$RUNNER_TEMP/$v.o"
+            for pair in "test.cc:$v" "resource.cc:res-$v" "fenv_test.cc:fenv-$v" "followup/edge.cc:followup/$v"; do
+              g++ "${flags[@]}" "tests/${pair%%:*}" "$RUNNER_TEMP/$v.o" -Wl,--gc-sections -o "tests/${pair#*:}"
+            done
+            OMP_NUM_THREADS=4 "tests/$v" > "tests/$v.correct.csv"
+            OMP_NUM_THREADS=1 "tests/fenv-$v" > "tests/fenv-$v.csv"
+          done
+          python3 tests/validate.py tests
+          cat tests/{base,helper}.correct.csv tests/fenv-{base,helper}.csv
+      - name: ASan UBSan and no-OpenMP numerical contract
+        run: |
+          set -euxo pipefail
+          flags=(-std=c++11 -O1 -g0 -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -Iupstream/src)
+          g++ "${flags[@]}" -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie upstream/src/Transforms.cc tests/test.cc -Wl,--gc-sections -no-pie -o "$RUNNER_TEMP/gamma-san"
+          OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/gamma-san" > tests/sanitized.csv
+          cmp tests/helper.correct.csv tests/sanitized.csv
+          for v in base helper; do
+            src="$RUNNER_TEMP/baseline.cc"; if [[ "$v" == helper ]]; then src=upstream/src/Transforms.cc; fi
+            g++ "${flags[@]}" "$src" tests/test.cc -Wl,--gc-sections -o "$RUNNER_TEMP/noomp-$v"
+            "$RUNNER_TEMP/noomp-$v" > "tests/noomp-$v.csv"
+          done
+          cmp tests/base.correct.csv tests/noomp-base.csv
+          cmp tests/helper.correct.csv tests/noomp-helper.csv
+      - name: FastCGI paired decoded output and independent oracle
+        run: |
+          set -eo pipefail
+          /usr/bin/python3 tests/server_test.py | tee tests/server.log
+      - name: Paired resource and representative end-to-end measurements
+        run: |
+          set -eo pipefail
+          for t in 1 4; do
+            /usr/bin/python3 tests/resbench.py 1024 "$t"
+            /usr/bin/python3 tests/server_bench.py "$t"
+          done
+          /usr/bin/python3 tests/followup/edge_run.py
+          python3 tests/summary.py | tee tests/benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gamma-staging-linux-evidence
+          path: |
+            tests/*.csv
+            tests/*.log
+            tests/*.txt
+            tests/summary.json
+            tests/followup/edge_results.csv
+          retention-days: 14
+          if-no-files-found: ignore
+
+  macos-native:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.STAGING }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exact candidate identity
+        run: |
+          set -eux
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          test "$(git diff --name-only "$UPSTREAM" HEAD)" = src/Transforms.cc
+          echo '29664ffe151fc4823c6cd6037495cd1df4c0cc38bba9ee98448e2679b8adfe1b  src/Transforms.cc' | shasum -a 256 -c -
+      - name: Install official native dependencies
+        run: brew install automake libtool pkgconf fcgi libtiff jpeg-turbo openjpeg libmemcached webp libavif jpeg-xl libomp eigen
+      - name: Configure, compile and check
+        run: |
+          set -eo pipefail
+          ./autogen.sh
+          export CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix)/opt/libomp/include"
+          export CPPFLAGS=${CFLAGS}
+          export LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix)/opt/libomp/lib"
+          ./configure
+          make -j2
+          make check </dev/null
