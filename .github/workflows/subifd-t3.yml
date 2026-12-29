@@ -1,0 +1,146 @@
+name: IIPImage SubIFD Staging T3
+on:
+  push:
+    branches: [ci/subifd-directory-selection-t3]
+    paths: ['.github/workflows/subifd-t3.yml', 'ci/subifd/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+  STAGING: 467a4574ddedaa41a02e281e3997bf0c84d9e29f
+jobs:
+  linux-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact Staging lineage and allowed delta
+        run: |
+          test "$(git merge-base "$BASE" "$STAGING")" = "$BASE"
+          test "$(git rev-list --count "$BASE..$STAGING")" = 2
+          test "$(git rev-parse "$STAGING^{tree}")" = e80a7033cd23e4e9271ee258f570f09b4e5fc0
+          git diff --check "$BASE" "$STAGING"
+          printf '%s\n' src/IIPImage.h src/Makefile.am src/TPTImage.cc src/TPTImageTest.cc | sort > "$RUNNER_TEMP/allowlist"
+          git diff --name-only "$BASE" "$STAGING" | sort | diff - "$RUNNER_TEMP/allowlist"
+          git worktree add --detach "$RUNNER_TEMP/staging" "$STAGING"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
+          git -C "$RUNNER_TEMP/baseline" apply --check "$PWD/ci/subifd/research.patch"
+          git -C "$RUNNER_TEMP/baseline" apply "$PWD/ci/subifd/research.patch"
+          for file in src/IIPImage.h src/TPTImage.cc; do cmp "$RUNNER_TEMP/baseline/$file" "$RUNNER_TEMP/staging/$file"; done
+          git -C "$RUNNER_TEMP/baseline" apply -R "$PWD/ci/subifd/research.patch"
+          git -C "$RUNNER_TEMP/baseline" diff --exit-code
+          git diff --stat "$BASE" "$STAGING"
+      - name: Install upstream native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config g++ libfcgi-dev libfcgi-bin libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev python3-tifffile python3-numpy python3-pil
+          pkg-config --modversion libtiff-4
+          g++ --version
+      - name: Baseline RED for new native regression
+        run: |
+          read -ra cflags <<< "$(pkg-config --cflags libtiff-4)"
+          read -ra libs <<< "$(pkg-config --libs libtiff-4)"
+          b="$RUNNER_TEMP/baseline"
+          cp "$RUNNER_TEMP/staging/src/TPTImageTest.cc" "$RUNNER_TEMP/test.cc"
+          g++ -DVERSION='"1.4"' -std=c++11 -O2 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -I"$b/src" "${cflags[@]}" "$RUNNER_TEMP/test.cc" "$b/src/TPTImage.cc" "$b/src/IIPImage.cc" "$b/src/EXIF.cc" "${libs[@]}" -o "$RUNNER_TEMP/new-test"
+          set +e
+          (cd "$RUNNER_TEMP"; ./new-test) > baseline-native.log 2>&1
+          rc=$?
+          set -e
+          cat baseline-native.log
+          test "$rc" -eq 1
+          grep -F 'Tile returned from the wrong resolution' baseline-native.log
+      - name: Baseline controls and expected SubIFD failures (three input codecs)
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh baseline "$RUNNER_TEMP/baseline" 2>&1 | tee baseline-replay.log
+      - name: Exact Staging differential (three input codecs)
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh candidate "$RUNNER_TEMP/staging" 2>&1 | tee staging-replay.log
+      - name: Exact Staging ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -o pipefail
+          bash ci/subifd/replay.sh sanitizer "$RUNNER_TEMP/staging" 2>&1 | tee sanitizer.log
+      - name: Configure, build and native make check
+        run: |
+          cd "$RUNNER_TEMP/staging"
+          ./autogen.sh
+          ./configure
+          make -j2
+          timeout 120s make check </dev/null
+      - name: Valid classic and SubIFD TIFFs via FastCGI JPEG requests
+        run: |
+          set -o pipefail
+          /usr/bin/python3 ci/subifd/fcgi.py "$RUNNER_TEMP/staging/src/iipsrv.fcgi" 2>&1 | tee fcgi.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-t3-evidence
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            *.log
+            ${{ runner.temp }}/staging/config.log
+            ${{ runner.temp }}/staging/src/test-suite.log
+  macos-native:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 467a4574ddedaa41a02e281e3997bf0c84d9e29f
+          persist-credentials: false
+      - name: Install upstream macOS dependencies
+        run: |
+          brew install automake libtool pkgconf fcgi libtiff jpeg-turbo openjpeg libmemcached webp libavif jpeg-xl libomp eigen
+          pkg-config --modversion libtiff-4
+      - name: Upstream configure, build and make check on exact Staging
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          test "$(git rev-parse HEAD^{tree})" = e80a7033cd23e4e9271ee258f570f09b4e5fc0
+          ./autogen.sh
+          export CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix)/opt/libomp/include"
+          export CPPFLAGS="$CFLAGS"
+          export LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix)/opt/libomp/lib"
+          ./configure
+          make -j2
+          make check </dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-t3-evidence
+          path: |
+            config.log
+            src/test-suite.log
+          retention-days: 14
+          if-no-files-found: ignore
+  older-libtiff-compile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile touched units on 4.3.0; no claim of full compatibility
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libtiff-dev pkg-config
+          pkg-config --modversion libtiff-4
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/stage" "$STAGING"
+          read -ra cflags <<< "$(pkg-config --cflags libtiff-4)"
+          for tree in "$RUNNER_TEMP/base" "$RUNNER_TEMP/stage"; do
+            for unit in TPTImage IIPImage; do
+              g++ -DVERSION='"1.4"' -std=c++11 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -I"$tree/src" "${cflags[@]}" -c "$tree/src/$unit.cc" -o "$RUNNER_TEMP/$unit.o"
+            done
+          done
+          echo 'Baseline and exact Staging changed units compile. Integrated replay remains blocked by pre-existing EXIF libtiff 4.3 API incompatibility.'
