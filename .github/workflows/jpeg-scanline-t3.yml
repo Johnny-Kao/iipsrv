@@ -1,0 +1,111 @@
+name: JPEG scanline Staging T3
+on:
+  push:
+    branches: [ci/jpeg-scanline-downsampling-t3]
+    paths: ['.github/workflows/jpeg-scanline-t3.yml', 'ci/jpeg/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+  STAGING: 5a9e1f80eb24c94a425f80ab832456e882c01d88
+  STAGING_TREE: a973e9219bb3f9b1e3d3852705f668607d4a2c01
+jobs:
+  jpeg-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact staged lineage, tree and independent research patch
+        run: |
+          set -x
+          test "$(git merge-base "$BASE" "$STAGING")" = "$BASE"
+          test "$(git rev-list --count "$BASE..$STAGING")" = 2
+          test "$(git rev-parse "$STAGING^{tree}")" = "$STAGING_TREE"
+          git diff --check "$BASE" "$STAGING"
+          printf '%s\n' src/JPEGImage.cc src/JPEGImageTest.cc src/Makefile.am | sort > "$RUNNER_TEMP/allowlist"
+          git diff --name-only "$BASE" "$STAGING" | sort | diff - "$RUNNER_TEMP/allowlist"
+          git diff --stat "$BASE" "$STAGING"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/staging" "$STAGING"
+          mkdir -p "$RUNNER_TEMP/verify/src" ci/jpeg/src
+          cp "$RUNNER_TEMP/baseline/src/JPEGImage.cc" "$RUNNER_TEMP/verify/src/"
+          (cd "$RUNNER_TEMP/verify" && patch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/ci/jpeg/jpeg-scanline.patch")
+          cmp "$RUNNER_TEMP/verify/src/JPEGImage.cc" "$RUNNER_TEMP/staging/src/JPEGImage.cc"
+          cp "$RUNNER_TEMP/staging/src/JPEGImage.cc" ci/jpeg/src/JPEGImage.cc
+          cmp ci/jpeg/src/JPEGImage.cc "$RUNNER_TEMP/staging/src/JPEGImage.cc"
+      - name: Install native JPEG dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libjpeg-dev python3-numpy python3-pil time
+          pkg-config --modversion libjpeg
+          g++ --version
+      - name: Contract oracle - exact baseline and staged regression
+        run: |
+          set -o pipefail
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          testsrc="$RUNNER_TEMP/staging/src/JPEGImageTest.cc"
+          for mode in baseline staging; do
+            b="$RUNNER_TEMP/$mode"
+            g++ -std=c++11 -DHAVE_GLOB_H=1 -O2 -I"$b/src" "$testsrc" "$b/src/JPEGImage.cc" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$RUNNER_TEMP/contract-$mode"
+            (cd "$RUNNER_TEMP"; "./contract-$mode") 2>&1 | tee "$mode-contract.log"
+            grep -F 'JPEG contract: 84 checks, 319324 samples PASS' "$mode-contract.log"
+          done
+          cmp baseline-contract.log staging-contract.log
+      - name: Broader valid JPEG differential, sanitizer and allocation retry
+        run: |
+          set -o pipefail
+          args=()
+          if [[ "${{ matrix.os }}" == "ubuntu-24.04" ]]; then args=(--benchmark); fi
+          PATH="/usr/bin:$PATH" bash ci/jpeg/tests/run.sh "$RUNNER_TEMP/baseline" "${args[@]}" 2>&1 | tee jpeg-differential.log
+      - name: Exact Staging contract under ASan and UBSan
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -o pipefail
+          b="$RUNNER_TEMP/staging"
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          g++ -std=c++11 -DHAVE_GLOB_H=1 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -I"$b/src" "$b/src/JPEGImageTest.cc" "$b/src/JPEGImage.cc" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$RUNNER_TEMP/contract-san"
+          (cd "$RUNNER_TEMP"; ./contract-san) 2>&1 | tee sanitizer-contract.log
+          cmp staging-contract.log sanitizer-contract.log
+      - name: Install official native server dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get install -y autoconf automake libtool libfcgi-dev libfcgi-bin libtiff-dev libpng-dev libturbojpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev
+      - name: Full baseline and staged configure, build and make check
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -o pipefail
+          for mode in baseline staging; do
+            (cd "$RUNNER_TEMP/$mode"; ./autogen.sh; ./configure; make -j2; timeout 180s make check </dev/null) 2>&1 | tee "$mode-native.log"
+          done
+          grep -F 'PASS: jpeg-regression' staging-native.log
+          grep -F 'JPEG contract: 84 checks, 319324 samples PASS' "$RUNNER_TEMP/staging/src/jpeg-regression.log"
+      - name: FastCGI actual valid JPEG tile and region differential
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -o pipefail
+          /usr/bin/python3 ci/jpeg/tests/generate.py "$RUNNER_TEMP/fcgi-images"
+          /usr/bin/python3 ci/jpeg/fcgi.py "$RUNNER_TEMP/baseline/src/iipsrv.fcgi" "$RUNNER_TEMP/staging/src/iipsrv.fcgi" "$RUNNER_TEMP/fcgi-images" 2>&1 | tee fcgi.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jpeg-t3-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            *.log
+            ${{ runner.temp }}/baseline/config.log
+            ${{ runner.temp }}/baseline/src/test-suite.log
+            ${{ runner.temp }}/staging/config.log
+            ${{ runner.temp }}/staging/src/test-suite.log
+            ${{ runner.temp }}/staging/src/jpeg-regression.log
