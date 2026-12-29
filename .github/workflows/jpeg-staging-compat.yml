@@ -1,0 +1,58 @@
+name: JPEG Staging older-library candidate compatibility
+on:
+  push:
+    branches: [ci/jpeg-scanline-downsampling-t3]
+    paths: ['.github/workflows/jpeg-staging-compat.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+  STAGING: 5a9e1f80eb24c94a425f80ab832456e882c01d88
+  STAGING_TREE: a973e9219bb3f9b1e3d3852705f668607d4a2c01
+jobs:
+  candidate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact staged source
+        run: |
+          test "$(git merge-base "$BASE" "$STAGING")" = "$BASE"
+          test "$(git rev-list --count "$BASE..$STAGING")" = 2
+          test "$(git rev-parse "$STAGING^{tree}")" = "$STAGING_TREE"
+          git worktree add --detach "$RUNNER_TEMP/staging" "$STAGING"
+      - name: Install normal JPEG test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libjpeg-dev python3-numpy python3-pil
+          pkg-config --modversion libjpeg
+          g++ --version
+      - name: Candidate valid JPEG output and allocation recovery
+        run: |
+          set -euo pipefail
+          b="$RUNNER_TEMP/staging"
+          w="$RUNNER_TEMP/candidate-check"
+          mkdir -p "$w"
+          /usr/bin/python3 ci/jpeg/tests/generate.py "$w/images"
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          g++ -std=c++11 -DHAVE_GLOB_H=1 -O2 -I"$b/src" ci/jpeg/tests/check.cpp "$b/src/JPEGImage.cc" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$w/check"
+          "$w/check" "$w/images/"[0-5].jpg > "$w/check.txt"
+          if grep -qi exception "$w/check.txt"; then echo 'Candidate valid JPEG check returned an exception'; exit 1; fi
+          count=$(grep -cE '^[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+$' "$w/check.txt")
+          test "$count" -eq 92
+          echo "Candidate normal JPEG output checks: $count/92 PASS (older-library baseline differential remains NOT TESTED)"
+          g++ -std=c++11 -DHAVE_GLOB_H=1 -O2 -I"$b/src" ci/jpeg/tests/fail.cpp "$b/src/JPEGImage.cc" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$w/fail"
+          "$w/fail" "$w/images/0.jpg"
+      - name: Candidate independent native oracle and sanitizer
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          b="$RUNNER_TEMP/staging"
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          g++ -std=c++11 -DHAVE_GLOB_H=1 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -I"$b/src" "$b/src/JPEGImageTest.cc" "$b/src/JPEGImage.cc" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$RUNNER_TEMP/contract-san"
+          (cd "$RUNNER_TEMP"; ./contract-san)
