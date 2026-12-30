@@ -21,9 +21,28 @@
 #include <new>
 #include <cmath>
 #include <limits>
+#include <cstdlib>
 #include "JPEGCompressor.h"
 
 using namespace std;
+
+
+// At high quality, ISLOW avoids the slow quantization path on libjpeg-turbo/AVX2.
+static J_DCT_METHOD selectDctMethod( int quality )
+{
+  if( quality < 98 ) return JDCT_FASTEST;
+
+#if defined(LIBJPEG_TURBO_VERSION_NUMBER) && LIBJPEG_TURBO_VERSION_NUMBER >= 2000000 && \
+    defined(WITH_SIMD) && WITH_SIMD && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__))
+  // Retain the original method when SIMD dispatch is explicitly overridden.
+  static const bool accelerated = __builtin_cpu_supports("avx2") &&
+    !getenv( "JSIMD_FORCENONE" ) && !getenv( "JSIMD_FORCESSE2" ) &&
+    !getenv( "JSIMD_FORCEAVX2" );
+  if( accelerated ) return JDCT_ISLOW;
+#endif
+  return JDCT_FASTEST;
+}
 
 
 // Define round() function for older MSVC compilers
@@ -199,8 +218,8 @@ void JPEGCompressor::InitCompression( const RawTile& rawtile, unsigned int strip
   // Add DPI
   writeResolution();
 
-  // Set DCT method to fastest - must do this after we've set the defaults!
-  cinfo.dct_method = JDCT_FASTEST;
+  // Select DCT method after setting the defaults.
+  cinfo.dct_method = selectDctMethod( Q );
 
   jpeg_set_quality( &cinfo, Q, TRUE );
 
@@ -356,9 +375,8 @@ unsigned int JPEGCompressor::Compress( RawTile& rawtile )
   // Add DPI
   writeResolution();
   
-  // Set compression quality (fastest, but possibly slower depending
-  //  on hardware) - must do this after we've set the defaults!
-  cinfo.dct_method = JDCT_FASTEST;
+  // Select DCT method after setting the defaults.
+  cinfo.dct_method = selectDctMethod( Q );
 
   jpeg_set_quality( &cinfo, Q, TRUE );
 
